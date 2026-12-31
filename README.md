@@ -31,8 +31,14 @@ You need a phone or tablet with Android 11 or newer, on the same network as the 
 1. Install Anchor on your phone from [F-Droid](https://f-droid.org/packages/com.anchor.software/).
 2. On the Deck, press the **Steam** button, then choose **Power** > **Switch to Desktop**.
 3. Download **Install Anchor** from the [releases page](https://github.com/anchor-software-org/anchor-gamemode/releases) and double-click it. If SteamOS asks, press **Continue**.
+
+   <img src="docs/images/install.png" alt="SteamOS asks before it starts Install Anchor" width="600">
+
 4. Open Anchor on your phone and tap your Deck.
 5. Anchor asks on the Deck whether to pair. If both screens show the same number, press **They match** on your phone and **Approve** on the Deck.
+
+   <img src="docs/images/pair.png" alt="The Deck shows the pairing number, with Approve and Reject" width="600">
+
 6. Double-click **Return to Gaming Mode**.
 
 You only pair once. After that, your phone connects whenever the Deck is on.
