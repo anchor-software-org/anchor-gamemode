@@ -243,7 +243,7 @@ def test(args):
     check("the screen can be captured", image is not None, f"{len(image) // 1024} KB" if image else "")
     for name in ("seen.py", "input.py"):
         ssh(f"cat > /tmp/{name}", input=(VM / "guest" / name).read_bytes(), timeout=10)
-    places = [("200", "150"), ("900", "600")]
+    places = [("200", "150"), ("300", "220")]  # These fit even when the VM's window is small.
     seen = []
     for place in places:
         send_input("move", *place)
