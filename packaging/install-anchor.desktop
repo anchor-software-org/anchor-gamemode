@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Install Anchor
+Comment=Download and install Anchor, or update it
+Exec=bash -c "set -o pipefail; rm -rf ~/.cache/anchor-install && mkdir -p ~/.cache/anchor-install && cd ~/.cache/anchor-install && curl -fL --progress-bar https://github.com/anchor-software-org/anchor-gamemode/releases/download/@TAG@/anchor-gamemode-x86_64.tar.gz | tar -xz && bash anchor-gamemode/install.sh && cd && rm -rf ~/.cache/anchor-install && systemd-run --user --quiet --collect kdialog --title Anchor --msgbox '<h3>Anchor is ready</h3>Now open Anchor on your phone and tap this Deck. A question will appear here.' || read -rp 'Something went wrong. Press Enter to close.'"
+Icon=system-software-install
+Terminal=true

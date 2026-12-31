@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Runs SteamOS in a virtual machine, to try things in the real Game Mode."""
+
+import argparse
+import json
+import os
+import selectors
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VM = Path(__file__).resolve().parent / "vm"
+DISK = VM / "disk"
+# Where the Game Mode version of Anchor is worked on.
+APP = Path(os.environ.get("ANCHOR_SOURCE", VM.parent.parent / "anchor-gamemode-app"))
+SYSTEM = DISK / "steamos-system.qcow2"
+RECOVERY = DISK / "steamdeck-recovery-boot.qcow2"
+UNIT = "anchor-steamos-vm"
+FRESH = "fresh"
+MEMORY_GB = 6
+SSH_PORT = {"installed": 2223, "recovery": 2222}
+GUEST_ENV = "export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
+
+
+def fail(message):
+    sys.exit(f"steamvm: {message}")
+
+
+def say(message):
+    print(message, flush=True)
+
+
+def running():
+    return subprocess.run(["systemctl", "--user", "is-active", "-q", UNIT]).returncode == 0
+
+
+def need_running():
+    if not running():
+        fail("the VM is off. Start it with: steamvm start")
+
+
+def wait(what, seconds, check):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if result := check():
+            return result
+        if not running():
+            fail(f"the VM stopped while waiting for {what}. See: steamvm log")
+        time.sleep(1)
+    fail(f"gave up on {what} after {seconds} seconds. See: steamvm log")
+
+
+# The virtual machine
+
+
+def qemu(system):
+    """Game Mode needs Vulkan, so SteamOS's own AMD driver shares this PC's GPU (drm_native_context). With venus,
+    Gamescope 3.16 crashes. The recovery system only shows a picture with qxl."""
+    command = [
+        "qemu-system-x86_64", "-name", UNIT, "-enable-kvm", "-cpu", "host", "-smp", "8", "-m", f"{MEMORY_GB}G",
+        "-machine", "q35,accel=kvm,memory-backend=ram",
+        "-object", f"memory-backend-memfd,id=ram,size={MEMORY_GB}G,share=on",
+        "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+        "-drive", f"if=pflash,unit=1,format=raw,file={DISK}/OVMF_VARS.fd",
+        # unsafe is much faster, but a crash of this PC can break the disk. `steamvm reset` brings it back.
+        "-drive", f"if=none,id=system,file={SYSTEM},format=qcow2,cache=unsafe,discard=unmap",
+        "-device", "nvme,drive=system,serial=ANCHORSTEAMOS01",
+        "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2223-:2022,"
+        # Anchor, reachable from this PC only. The PC's own Anchor uses port 5027.
+        "hostfwd=udp:127.0.0.1:5127-:5027",
+        "-device", "virtio-net-pci,netdev=net0", "-device", "virtio-rng-pci",
+        "-device", "qemu-xhci", "-device", "usb-tablet", "-device", "usb-kbd",
+        "-serial", f"file:{DISK}/serial.log", "-qmp", f"unix:{DISK}/qmp.sock,server=on,wait=off",
+    ]
+    if system == "recovery":
+        # It must be writable, or the recovery system stops while booting.
+        return command + ["-drive", f"if=none,id=recovery,file={RECOVERY},format=qcow2",
+                          "-device", "virtio-blk-pci,drive=recovery,bootindex=0", "-vga", "qxl", "-display", "gtk"]
+    return command + ["-device", "virtio-vga-gl,drm_native_context=on,blob=on,hostmem=4G,xres=1280,yres=800",
+                      "-display", "gtk,gl=on"]
+
+
+def launch(system):
+    for path in [SYSTEM] + [RECOVERY] * (system == "recovery"):
+        if not path.exists():
+            fail(f"{path} is missing")
+    available = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1]) >> 20
+    if available < MEMORY_GB + 2:
+        fail(f"the VM needs {MEMORY_GB} GB of memory and only {available} GB is available")
+    keep = [f"--setenv={k}={os.environ[k]}" for k in ("WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR") if k in os.environ]
+    subprocess.run(["systemd-run", "--user", "-q", "--collect", f"--unit={UNIT}", *keep, *qemu(system)], check=True)
+    wait("SteamOS to boot", 90, lambda: ssh("true", system=system, quiet=True, timeout=4).returncode == 0)
+
+
+def ssh(command, system="installed", quiet=False, timeout=None, **options):
+    base = ["ssh", "-i", DISK / "ssh-key", "-p", str(SSH_PORT[system]), "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"]
+    if quiet:
+        options.setdefault("stdout", subprocess.DEVNULL)
+        options.setdefault("stderr", subprocess.DEVNULL)
+    if "input" not in options:
+        options.setdefault("stdin", subprocess.DEVNULL)
+    try:
+        return subprocess.run([*base, "deck@127.0.0.1", GUEST_ENV + command], timeout=timeout, **options)
+    except subprocess.TimeoutExpired as error:
+        return subprocess.CompletedProcess(error.cmd, 124, b"", b"timed out")
+
+
+# What happens in Game Mode
+
+
+def steam_is_up():
+    return ssh("systemctl --user is-active -q gamescope-session && pgrep -x steamwebhelper", quiet=True, timeout=8).returncode == 0
+
+
+def frame():
+    """What Game Mode shows, taken as Anchor would. QEMU can't see it. Frames only come when something changes, so
+    this moves the pointer meanwhile."""
+    capture = ("f=$(mktemp)\n timeout 8 gst-launch-1.0 -q pipewiresrc target-object=gamescope num-buffers=1 ! videoconvert "
+               "! pngenc ! filesink location=$f >&2 & sleep 1; python3 - move 5 5 move 6 6 >&2; wait; cat $f; rm $f")
+    result = ssh(capture, input=(VM / "guest/input.py").read_bytes(), capture_output=True, timeout=20)
+    return result.stdout if result.stdout.startswith(b"\x89PNG") else None
+
+
+def send_input(*steps):
+    result = ssh("python3 - " + shlex.join(steps), input=(VM / "guest/input.py").read_bytes(), capture_output=True, timeout=15)
+    if result.returncode:
+        fail("Gamescope did not take the input: " + result.stderr.decode().strip())
+    return result.stdout.decode()
+
+
+def observe():
+    """What the apps in Game Mode see: the pointer's place, then the keys held down."""
+    return ssh("python3 /tmp/seen.py", capture_output=True, timeout=10).stdout.decode()
+
+
+# Commands
+
+
+def start(args):
+    if running():
+        say("The VM is already on.")
+    else:
+        launch("installed")
+    # SteamOS sleeps after an hour without use, and the virtual GPU has no picture after waking up.
+    ssh("sudo -n systemctl mask --runtime sleep.target suspend.target", quiet=True, timeout=10)
+    say("SteamOS is up. Waiting for Steam (the first start takes longer)...")
+    wait("Steam", 240, steam_is_up)
+    say("Game Mode is ready.")
+
+
+def stop(args):
+    if not running():
+        return say("The VM is off.")
+    # Game Mode ignores the virtual power button.
+    if not args.force:
+        for system in SSH_PORT:
+            ssh("sudo -n systemctl poweroff", system=system, quiet=True, timeout=6)
+        end = time.monotonic() + 30
+        while running() and time.monotonic() < end:
+            time.sleep(0.5)
+        if running():
+            fail("SteamOS did not shut down. Use: steamvm stop --force")
+    subprocess.run(["systemctl", "--user", "stop", UNIT], stderr=subprocess.DEVNULL)
+    say("The VM is off.")
+
+
+def status(args):
+    if not running():
+        return say("VM: off")
+    up = ssh("true", quiet=True, timeout=5).returncode == 0
+    say("VM: on\nSteamOS: " + ("up" if up else "not answering (still booting?)"))
+    if up:
+        say("Game Mode: " + ("ready" if steam_is_up() else "starting"))
+
+
+def reset(args):
+    was_on = running()
+    if was_on:
+        stop(argparse.Namespace(force=True))
+    if subprocess.run(["qemu-img", "snapshot", "-a", FRESH, SYSTEM]).returncode:
+        fail("could not go back to the fresh install")
+    (DISK / "phone/trusted_peers.txt").unlink(missing_ok=True)  # The new Anchor in the VM is a stranger to it.
+    say("SteamOS is back to a fresh install.")
+    if was_on:
+        start(args)
+
+
+def run(args):
+    need_running()
+    command = shlex.join(args.command) if len(args.command) > 1 else "".join(args.command)
+    interactive = not command and sys.stdin.isatty()
+    if interactive:
+        os.execvp("ssh", ["ssh", "-t", "-i", str(DISK / "ssh-key"), "-p", str(SSH_PORT["installed"]), "-o", "LogLevel=ERROR",
+                          "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "deck@127.0.0.1"])
+    sys.exit(ssh(command or "bash -s", stdin=sys.stdin).returncode)
+
+
+def push(args):
+    need_running()
+    sys.exit(subprocess.run(["scp", "-q", "-r", "-i", DISK / "ssh-key", "-P", str(SSH_PORT["installed"]), "-o", "LogLevel=ERROR",
+                             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", *args.files,
+                             "deck@127.0.0.1:"]).returncode)
+
+
+def shot(args):
+    need_running()
+    image = frame() or fail("Gamescope sent no picture")
+    Path(args.file).write_bytes(image)
+    say(args.file)
+
+
+def click(args):
+    need_running()
+    send_input("move", str(args.x), str(args.y), "click")
+
+
+def key(args):
+    need_running()
+    send_input(*(part for name in args.names for part in ("key", name)))
+
+
+def test(args):
+    """Checks what Anchor needs from Game Mode."""
+    need_running()
+    failed = []
+
+    def check(name, ok, detail=""):
+        say(f"{'ok  ' if ok else 'FAIL'}  {name}{': ' + detail if detail else ''}")
+        if not ok:
+            failed.append(name)
+        return ok
+
+    check("Game Mode and Steam are running", steam_is_up())
+    gpu = ssh("journalctl --user -b -u gamescope-session -o cat | grep -oP \"selecting physical device '\\K[^']+\" | tail -1",
+              capture_output=True, timeout=10).stdout.decode().strip()
+    check("Gamescope uses the GPU", "AMD" in gpu, gpu)
+    image = frame()
+    check("the screen can be captured", image is not None, f"{len(image) // 1024} KB" if image else "")
+    for name in ("seen.py", "input.py"):
+        ssh(f"cat > /tmp/{name}", input=(VM / "guest" / name).read_bytes(), timeout=10)
+    places = [("200", "150"), ("900", "600")]
+    seen = []
+    for place in places:
+        send_input("move", *place)
+        seen.append(tuple(observe().split()[:2]))
+    check("the pointer goes where it is sent", seen == places, "" if seen == places else str(seen))
+    held = ssh("python3 /tmp/input.py hold shift >/dev/null & sleep 1; python3 /tmp/seen.py; wait; python3 /tmp/seen.py",
+               capture_output=True, timeout=15)
+    keys = [line.split()[2:] for line in held.stdout.decode().splitlines()]
+    check("a key is pressed and let go", keys == [["42"], []], "" if keys == [["42"], []] else str(keys))
+    sys.exit(bool(failed))
+
+
+def anchor(args):
+    """Installs a build the way a Steam Deck owner would."""
+    need_running()
+    source = Path(args.file) if args.file else VM.parent / "target/release-files/anchor-gamemode-x86_64.tar.gz"
+    if not source.exists():
+        fail(f"{source} is missing. Build it with: scripts/build.sh test")
+    with source.open("rb") as archive:
+        command = "rm -rf ~/.cache/anchor-install && mkdir -p ~/.cache/anchor-install && cd ~/.cache/anchor-install && " \
+                  "tar -xz && bash anchor-gamemode/install.sh && cd && rm -rf ~/.cache/anchor-install"
+        if ssh(command, stdin=archive).returncode:
+            fail("Anchor was not installed")
+
+
+def phone(args):
+    """Connects a stand-in phone to Anchor in the VM, sends it input and saves the last picture it received."""
+    need_running()
+    program = APP / "anchor-core/target/debug/examples/phone"
+    if not program.exists():
+        fail(f"build the stand-in phone first: cargo build --example phone, in {APP}/anchor-core")
+    folder = DISK / "phone"
+    process = subprocess.Popen([program, "127.0.0.1:5127", folder, *(args.actions or ["wait", "1"])],
+                               stdout=subprocess.PIPE, text=True)
+    for line in process.stdout:
+        print(line, end="", flush=True)
+        if line.startswith("waiting for the PC to approve"):
+            wait("the pairing request", 10, lambda: ssh(".local/bin/anchor-gamemode pair approve 'Test phone'", quiet=True).returncode == 0)
+    if process.wait():
+        fail("the phone could not use Anchor. See: steamvm log")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", folder / "screen.h264", "-update", "1", args.picture], check=True)
+    say(args.picture)
+
+
+def monitor(command):
+    """Runs one command in QEMU's monitor."""
+    with socket.socket(socket.AF_UNIX) as qmp:
+        qmp.settimeout(5)
+        qmp.connect(str(DISK / "qmp.sock"))
+        replies = qmp.makefile("r")
+        replies.readline()
+        result = {}
+        for request in ({"execute": "qmp_capabilities"},
+                        {"execute": "human-monitor-command", "arguments": {"command-line": command}}):
+            qmp.sendall(json.dumps(request).encode() + b"\n")
+            while not {"return", "error"} & result.keys():
+                result = json.loads(replies.readline())
+            answer, result = result, {}
+    return str(answer.get("return", answer)).strip()
+
+
+def share(args):
+    """The VM is hidden behind this PC, so devices can neither find nor reach it. This opens Anchor's port to the local
+    network and announces the VM there, until it is stopped. The phone app always connects to port 5027, so this PC's own
+    Anchor can't run at the same time."""
+    need_running()
+    probe = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3); "
+             "s.sendto(b'ANCHOR_PROBE_V1', ('127.0.0.1', 5028)); print(s.recv(8192).decode().split('\\n', 1)[1])")
+    answer = ssh(f'python3 -c "{probe}"', capture_output=True, timeout=10)
+    if answer.returncode:
+        fail("Anchor is not running in the VM. Install it with: steamvm anchor")
+    announce = APP / "anchor-desktop/target/debug/examples/announce"
+    if not announce.exists():
+        fail(f"build the announcer first: devenv shell -- cargo build --example announce, in {APP}/anchor-desktop")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect(("192.0.2.1", 9))  # Sends nothing; shows which address this PC uses.
+        address = route.getsockname()[0]
+    for stop_signal in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(stop_signal, signal.default_int_handler)
+    announcer = None
+    monitor("hostfwd_add net0 udp:127.0.0.1:5128-:5028")
+    try:
+        relay = Relay(address, {5027: 5127, 5028: 5128})
+        say(f"The VM is on your network as {json.loads(answer.stdout)['device_name']}. Press Ctrl+C to stop sharing.")
+        say("Approve a device with: steamvm run .local/bin/anchor-gamemode pair approve")
+        announcer = subprocess.Popen([announce, address, "5027"], stdin=subprocess.PIPE)
+        announcer.stdin.write(answer.stdout)
+        announcer.stdin.close()
+        relay.run(lambda: announcer.poll() is None and running())
+        fail("the VM stopped" if not running() else "could not announce the VM")
+    except OSError as error:
+        fail(f"could not open Anchor's ports; quit Anchor on this PC first ({error})")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if announcer:
+            announcer.terminate()
+        if running():
+            monitor("hostfwd_remove net0 udp:127.0.0.1:5128")
+        say("No longer shared.")
+
+
+class Relay:
+    """Passes packets between devices on the network and the VM. Each device gets its own socket, because QEMU's own
+    forwarding loses answers when several devices use one port."""
+
+    def __init__(self, address, ports):
+        self.poll = selectors.DefaultSelector()
+        self.devices = {}
+        for port, target in ports.items():
+            outside = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            outside.bind((address, port))
+            self.listen(outside, lambda s=outside, t=target: self.arrived(s, t))
+
+    def listen(self, sock, handle):
+        sock.setblocking(False)
+        self.poll.register(sock, selectors.EVENT_READ, handle)
+
+    def arrived(self, outside, target):
+        data, device = outside.recvfrom(65535)
+        inside = self.devices.get((device, target))
+        if not inside:
+            inside = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            inside.connect(("127.0.0.1", target))
+            self.devices[device, target] = inside
+            self.listen(inside, lambda: outside.sendto(inside.recv(65535), device))
+        inside.send(data)
+
+    def run(self, active):
+        check = 0
+        while True:
+            if time.monotonic() > check:
+                if not active():
+                    return
+                check = time.monotonic() + 2
+            for key, _ in self.poll.select(1):
+                try:
+                    key.data()
+                except OSError:
+                    pass  # Lost packets are normal in UDP.
+
+
+def log(args):
+    subprocess.run(["journalctl", "--user", "-u", UNIT, "-n", "20", "--no-pager", "-o", "cat"])
+    if running():
+        ssh("journalctl --user -b -u gamescope-session -u steam-launcher -u anchor-gamemode -n 40 --no-pager -o short", timeout=10)
+
+
+def install(args):
+    """Installs SteamOS again with Valve's installer. The recovery image already lets this PC in over SSH."""
+    if SYSTEM.exists() and not args.yes:
+        fail("this erases the VM's SteamOS. Add --yes to go on")
+    if running():
+        fail("stop the VM first")
+    SYSTEM.unlink(missing_ok=True)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", SYSTEM, "80G"], check=True)
+    launch("recovery")
+    key_line = shlex.quote((DISK / "ssh-key.pub").read_text().strip())
+    for step in ("install.sh", "prepare.sh"):
+        say(f"Running {step}...")
+        done = ssh(f"KEY={key_line} bash -s", system="recovery", input=(VM / "guest" / step).read_bytes(), timeout=1200)
+        if done.returncode:
+            fail(f"{step} failed")
+    stop(argparse.Namespace(force=False))
+    start(args)
+    # So that `stop` can shut it down, and `run` can use sudo.
+    sudo = "deck ALL=(ALL) NOPASSWD: ALL"
+    done = ssh(f"printf 'anchor-test\\nanchor-test\\n' | passwd && echo anchor-test | sudo -S sh -c "
+               f"'echo \"{sudo}\" > /etc/sudoers.d/zz-anchor-test && chmod 440 /etc/sudoers.d/zz-anchor-test'", quiet=True)
+    if done.returncode:
+        fail("could not set up sudo")
+    save(args)
+
+
+def save(args):
+    """Makes the VM's current state the one that `reset` goes back to."""
+    was_on = running()
+    if was_on:
+        stop(argparse.Namespace(force=False))
+    subprocess.run(["qemu-img", "snapshot", "-d", FRESH, SYSTEM], stderr=subprocess.DEVNULL)
+    subprocess.run(["qemu-img", "snapshot", "-c", FRESH, SYSTEM], check=True)
+    say("Saved. `steamvm reset` comes back to this.")
+    if was_on:
+        start(args)
+
+
+def main():
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    parser = argparse.ArgumentParser(prog="steamvm", description=__doc__)
+    commands = parser.add_subparsers(required=True, metavar="command")
+
+    def add(name, function, help):
+        command = commands.add_parser(name, help=help)
+        command.set_defaults(function=function)
+        return command
+
+    add("start", start, "turn the VM on and wait for Game Mode")
+    add("stop", stop, "shut the VM down").add_argument("--force", action="store_true", help="pull the plug")
+    add("status", status, "say what is running")
+    add("test", test, "check screen capture and input in Game Mode")
+    add("shot", shot, "save what Game Mode shows").add_argument("file", nargs="?", default="gamemode.png")
+    command = add("click", click, "click at a point on the screen")
+    command.add_argument("x", type=float)
+    command.add_argument("y", type=float)
+    add("key", key, "press keys, such as: up down enter esc").add_argument("names", nargs="+")
+    add("run", run, "run a command as the deck user, or open a shell").add_argument("command", nargs=argparse.REMAINDER)
+    add("push", push, "copy files to the deck user's home folder").add_argument("files", nargs="+")
+    add("anchor", anchor, "install Anchor in the VM").add_argument("file", nargs="?", help="an archive; default: the last build")
+    command = add("phone", phone, "connect a stand-in phone to Anchor and save what it sees")
+    command.add_argument("--picture", default="phone.png")
+    command.add_argument("actions", nargs=argparse.REMAINDER, help="such as: move 0.5 0.9 click key 81 text hello wait 1")
+    add("share", share, "let real devices on this network connect to the VM")
+    add("log", log, "show the logs of the VM and Game Mode")
+    add("reset", reset, "go back to the saved state")
+    add("save", save, "make the current state the saved one")
+    add("install", install, "install SteamOS again").add_argument("--yes", action="store_true")
+    args = parser.parse_args()
+    args.function(args)
+
+
+if __name__ == "__main__":
+    main()

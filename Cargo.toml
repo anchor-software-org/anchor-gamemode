@@ -1,0 +1,29 @@
+[package]
+name = "anchor-gamemode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+description = "Anchor for Steam Deck"
+
+[features]
+# FFmpeg built in, as in releases.
+ffmpeg-vendor = ["anchor/ffmpeg-vendor"]
+
+[dependencies]
+anchor = { path = "../anchor-gamemode-app/anchor-desktop", default-features = false }
+anchor-sdk = { path = "../anchor-gamemode-app/anchor-sdk/rust" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1.48", features = ["macros", "process", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.48", features = ["time"] }
+
+# The same FFmpeg bindings as Anchor. Patches only apply in the workspace being built.
+[patch.crates-io]
+ffmpeg-sys-next = { git = "https://github.com/anchor-software-org/rust-ffmpeg-sys", rev = "b241a24fe33ad2751ed9f444772b7ec7d25c89af" }
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,13 @@
+[Unit]
+Description=Anchor
+# Restarts with each switch between Gaming Mode and Desktop Mode, as each has its own screen and input.
+PartOf=graphical-session.target
+After=graphical-session.target gamescope-session.service
+
+[Service]
+ExecStart=%h/.local/bin/anchor-gamemode
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+folder="$HOME/.local/share/anchor-gamemode"
+if [[ "${1:-}" == uninstall ]]; then
+    exec bash "$folder/uninstall.sh"
+fi
+# Gaming Mode doesn't tell services which display it uses.
+export DISPLAY="${DISPLAY:-:0}"
+exec "$folder/anchor-gamemode" "$@"
