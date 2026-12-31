@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "anchor"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "anchor-core",
  "anchor-pipewire",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "anchor-core"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "anchor-sdk",
  "bytes",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "anchor-gamemode"
-version = "0.1.0"
+version = "0.1.0-beta.2"
 dependencies = [
  "anchor",
  "anchor-sdk",
@@ -100,10 +100,10 @@ dependencies = [
 
 [[package]]
 name = "anchor-sdk"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "bytes",
- "if-addrs",
+ "if-addrs 0.13.4",
  "prost",
  "prost-build",
  "quinn",
@@ -112,7 +112,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "sha2",
- "socket2 0.6.7",
+ "socket2",
  "thiserror",
  "tokio",
 ]
@@ -985,9 +985,9 @@ dependencies = [
 
 [[package]]
 name = "flume"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095"
+checksum = "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -1340,6 +1340,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1554,16 +1564,17 @@ dependencies = [
 
 [[package]]
 name = "mdns-sd"
-version = "0.13.11"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "328f4e1041f7cfeb3affccb814ddbe2f004856a2ce769c8bf22080d74c5204c6"
+checksum = "86dbb9f00c8c367f75ed3a775d3eb31d0375a72f58275ef64a1bc53c255a2ce2"
 dependencies = [
  "fastrand",
  "flume",
- "if-addrs",
+ "if-addrs 0.15.0",
  "log",
  "mio",
- "socket2 0.5.10",
+ "socket-pktinfo",
+ "socket2",
 ]
 
 [[package]]
@@ -2039,7 +2050,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.7",
+ "socket2",
  "thiserror",
  "tokio",
  "tracing",
@@ -2079,7 +2090,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.7",
+ "socket2",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -2556,13 +2567,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
-name = "socket2"
-version = "0.5.10"
+name = "socket-pktinfo"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+checksum = "ebed71a43801aa9e62b6d9a28c5b22802537920532af04b57138973e82961d26"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2758,7 +2770,7 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.7",
+ "socket2",
  "tokio-macros",
  "windows-link 0.101.0",
 ]

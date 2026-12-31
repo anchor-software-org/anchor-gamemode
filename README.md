@@ -77,10 +77,10 @@ scripts/build.sh test   # build it, in a container
 ./steamvm share    # let a real phone on your network connect
 ```
 
-It needs Anchor's `feat/gamemode` branch next to this repo:
+It needs Anchor's `feat/gamemode-2.4` branch next to this repo:
 
 ```bash
-git clone --branch feat/gamemode https://github.com/anchor-software-org/anchor ../anchor-gamemode-app
+git clone --branch feat/gamemode-2.4 https://github.com/anchor-software-org/anchor ../anchor-gamemode-app
 ```
 
 See [the test machine](vm/README.md) for setup, and [the design notes](docs/design.md) for background.
